@@ -33,13 +33,14 @@ export default defineConfig({
     plugins: [safeEmptyOutDir(), react()],
   resolve: { dedupe: ['react', 'react-dom', 'react-router-dom', 'antd', '@ant-design/icons', 'axios'] ,
         alias: process.env.LOCAL_SIBLINGS === '1' ? [
-            {find: '@yuku123/z-frontend-common/ui', replacement: WORKSPACE_FRONTEND_COMMON + '/components/ui/index.js'},
-            {find: '@yuku123/z-frontend-common', replacement: WORKSPACE_FRONTEND_COMMON + '/index.js'},
-            {find: '@yuku123/z-cache-component', replacement: LOCAL_COMPONENT_SRC},
+            {find: /^@yuku123\/z-cache-component\/pages$/, replacement: LOCAL_COMPONENT_SRC + '/pages.js'},
+            {find: /^@yuku123\/z-cache-component$/, replacement: LOCAL_COMPONENT_SRC + '/index.js'},
+            {find: /^@yuku123\/z-frontend-common\/ui$/, replacement: WORKSPACE_FRONTEND_COMMON + '/components/ui/index.js'},
+            {find: /^@yuku123\/z-frontend-common$/, replacement: WORKSPACE_FRONTEND_COMMON + '/index.js'},
         ] : {}},
     server: {
         port: 3026,
-        fs: {allow: ['..']},
+        fs: {allow: [fileURLToPath(new URL(process.env.LOCAL_SIBLINGS === '1' ? '../../../' : '../', import.meta.url))]},
         proxy: {
             // ⚠️ 组件里的请求是 `request.get('/cache/keys')`，而 request 实例的 baseURL 是 **/api**
             // （z-frontend-common 的默认值）⇒ 真正发出去的是 /api/cache/keys。

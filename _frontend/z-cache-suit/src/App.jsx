@@ -51,6 +51,7 @@ function ProtectedShell() {
         <AppLayout
             menuItems={menuItems}
             appTitle="z-cache 缓存中心"
+            appShort="cache"
             appVersion="0.1.0"
             appUser={user}
             appIcon={{ icon: <img src="/icon.png" alt="z-cache 缓存中心" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 8 }} />, color: '#f59e0b', label: 'z-cache 缓存中心' }}
