@@ -5,8 +5,8 @@
 z-cache 用 Java + Netty 实现了一个走 Redis 协议（RESP2）的内存数据服务：任何 RESP 客户端（Jedis / Lettuce /
 redis-cli / GUI）零修改即可连。它要解决的不是"再造一个 Redis 的每个特性"，而是把**缓存 + 数据结构 + 持久化 +
 分布式锁**这些一人公司基座天天要用的能力，收到一个能进 Maven Central、能被 `z-boot-parent` 统一装配、
-文档说中文的轻量件里。它**不追求** Lua、Cluster 分片、HyperLogLog、Geo 这些 Redis 高级面 —— 下面「命令支持」
-逐条写清了做到了哪一格。
+文档说中文的轻量件里。它在保留轻量件定位的同时，补齐了 **Lua 脚本原子执行** 与 **Cluster 分片路由**（16384 槽 / CRC16-XMODEM / hash tag / MOVED+ASK / CROSSSLOT），
+HyperLogLog、Geo 与自动故障转移仍不在范围内 —— 下面「命令支持」逐条写清了做到了哪一格。
 
 ---
 
@@ -17,7 +17,7 @@ redis-cli / GUI）零修改即可连。它要解决的不是"再造一个 Redis 
 | **仓库** | `z-cache` |
 | **Maven 坐标** | `io.github.yuku123:z-cache`（根聚合 POM，`packaging=pom`） |
 | **当前版本** | `1.3.7`（根 POM 用直接 `<version>`，**不是** `${revision}` CI-friendly 占位） |
-| **父项目** | `io.github.yuku123:z-boot-parent:1.2.4`（`<relativePath/>` 留空：parent 在 repo1，不在磁盘） |
+| **父项目** | `io.github.yuku123:z-boot-parent:1.2.6`（`<relativePath/>` 留空：parent 在 repo1，不在磁盘） |
 | **Maven Central** | 实测 `z-cache` 及 5 个子件在 `1.3.7` 与 `1.3.5` 均可从 repo1 取到（`.pom` HTTP 200；不存在版本回 404）。见下方「版本链」关于 CHANGELOG 仍标 Unreleased 的账目漂移 |
 | **默认端口** | `6379`（`RedisServer.DEFAULT_PORT`）；默认**只 bind `127.0.0.1`**，对外服务需显式 `--host 0.0.0.0` |
 | **数据库数** | 16（`MemoryStore.DEFAULT_DB_COUNT`） |
@@ -30,7 +30,7 @@ redis-cli / GUI）零修改即可连。它要解决的不是"再造一个 Redis 
 
 本仓是全组织迁移到 `z-boot-parent` 消费入口的试点，版本链三层，逐层实测：
 
-- **parent**：`io.github.yuku123:z-boot-parent:1.2.4`（repo1 可读，实测 200）。它负责 Java 8 的
+- **parent**：`io.github.yuku123:z-boot-parent:1.2.6`（repo1 可读，实测 200）。它负责 Java 8 的
   pluginManagement、第三方地板与兄弟仓权威表。
 - **floor（地板）**：第三方版本口径已并进 `z-boot-parent` 自身（`z-boot-dependencies` 文件夹随 2026-10-08 火车制拓扑退役）。
 - **fleet（舰队表）**：兄弟仓对外版本权威表也已并进 `z-boot-parent` 的 `dependencyManagement`（`z-boot-fleet` 文件夹同期退役）。
@@ -64,10 +64,10 @@ redis-cli / GUI）零修改即可连。它要解决的不是"再造一个 Redis 
 | Pub/Sub 含 `PSUBSCRIBE` 通配符 | `CommandHandler` · `common/protocol/RedisGlob`（与 `KEYS`/`SCAN`/`HSCAN`/`SSCAN`/`ZSCAN` 同一条 glob） | ✅ |
 | Stream 消费组 `XADD/XREAD/XREADGROUP/XACK/XPENDING/XGROUP/XINFO/XRANGE/XLEN/…` | `CommandHandler` | ✅（`XCLAIM`/`XAUTOCLAIM` ❌ 未实现；`XPENDING` 仅汇总形态） |
 | RDB 快照 + AOF 持久化（fsync 三档 `always/everysec/no`） | `core/persistence/RdbPersistence` · `AofPersistence` · 命令 `SAVE/BGSAVE/LASTSAVE/BGREWRITEAOF` | ✅ 真正落盘/重放 |
-| 分布式锁（客户端 API） | `z-cache-client` `lock/DistributedLock(Impl)` · `LockWatchdog` | ⚠ 基于 `SET NX PX` + **GET 后条件 DEL**，Watchdog 续约、fencing token；服务端无 Lua，**解锁非原子** |
-| Lua 脚本 `EVAL/EVALSHA/SCRIPT` | — | ❌ 服务端未实现（client 里预置的 `scripts/*.lua` 因此暂不起效） |
+| 分布式锁（客户端 API） | `z-cache-client` `lock/DistributedLock(Impl)` · `LockWatchdog` | ✅ 基于 `SET NX PX` + 服务端 Lua 原子解锁/续约（`EVAL` 走 `unlock.lua`/`renew.lua`），Watchdog 续约、fencing token；仅对无 Lua 老服务端保留 GET+DEL fallback |
+| Lua 脚本 `EVAL/EVALSHA/SCRIPT` | `z-cache-core` `script/LuaScriptEngine` · `CommandHandler` | ✅ LuaJ 5.1 沙箱、KEYS/ARGV、`redis.call/pcall/error_reply/status_reply/sha1hex`、5 秒超时、脚本缓存与 SHA 校验 |
 | 运维 `INFO/CLIENT/CONFIG/SLOWLOG/MONITOR/DEBUG/TIME/ECHO/PING` | `CommandHandler` | ✅（`CONFIG` 仅 GET/SET 且只认 AOF 自动挡两条旋钮名，其余回 `Unsupported CONFIG parameter`） |
-| Cluster 分片（16384 槽 / Gossip / 故障转移） | — | ❌ 无 `CLUSTER` 命令，属 2.0.0 规划 |
+| Cluster 分片（16384 槽 / MOVED / ASK / CROSSSLOT） | `z-cache-common` `cluster/ClusterHash` · `ClusterKeys`；`z-cache-core` `cluster/ClusterState` · `CLUSTER` 子命令；`z-cache-client` `cluster/ZCacheClusterClient` | ✅ CRC16-XMODEM + hash tag、槽归属与迁移/导入状态、`ASKING`、客户端拓扑缓存与重定向重试；静态 `CLUSTER MEET` 同步 NODES，不含 Gossip 心跳/自动故障转移 |
 | Spring Boot Starter | `z-cache-spring-boot-starter` `ZCacheAutoConfiguration` · `ZCacheTemplate` · `ZCachePool` | ✅ `z.cache.enabled=true` 时装配 |
 
 ---
@@ -76,11 +76,11 @@ redis-cli / GUI）零修改即可连。它要解决的不是"再造一个 Redis 
 
 ```
 z-cache/
-├── pom.xml                     # 根聚合 POM：继承 z-boot-parent:1.2.4，版本 1.3.7，log4j2 压回 2.17.2
-├── z-cache-common/             # 14 个 src/main 类：协议编解码、RedisGlob、共享类型（不引日志实现）
-├── z-cache-core/               # 27 个类：存储引擎 MemoryStore、RESP 服务端 RedisServer/ZCacheServerMain、
-│                               #   命令处理 CommandHandler、持久化 RdbPersistence/AofPersistence
-├── z-cache-client/             # 16 个类：ZCacheClient（同步/异步）、pool/ZCachePool、lock/* 分布式锁
+├── pom.xml                     # 根聚合 POM：继承 z-boot-parent:1.2.6，版本 1.3.7，log4j2 压回 2.17.2
+├── z-cache-common/             # 16 个 src/main 类：协议编解码、RedisGlob、Cluster 槽计算/键提取、共享类型（不引日志实现）
+├── z-cache-core/               # 29 个类：存储引擎 MemoryStore、RESP 服务端 RedisServer/ZCacheServerMain、
+│                               #   命令处理 CommandHandler、Lua 脚本引擎、Cluster 状态、持久化 RdbPersistence/AofPersistence
+├── z-cache-client/             # 17 个类：ZCacheClient（同步/异步）、pool/ZCachePool、lock/* 分布式锁、cluster/ZCacheClusterClient
 ├── z-cache-server/             # 2 个类：Main（委托 core.ZCacheServerMain）+ HealthCheck；maven-shade 打 fat jar
 ├── z-cache-spring-boot-starter/# 6 个类：ZCacheProperties/ZCacheAutoConfiguration/ZCacheTemplate/ZCacheEmbeddedServerConfig/CacheHostAutoConfiguration/CacheProxyController
 ├── Dockerfile                  # 多阶段 maven:temurin-8 → temurin-8-jre，EXPOSE 6379，非 root（uid 10001）
@@ -117,8 +117,8 @@ z-cache/
 mvn clean install -DskipTests
 ```
 
-第三方版本一律由 `z-boot-parent:1.2.4` 供给（第三方地板与兄弟仓权威表均已并入 parent 自身），
-模块 POM 不应再出现字面版本钉；若报找不到版本，先确认本地/镜像能解析到 `io.github.yuku123:z-boot-parent:1.2.4`。
+第三方版本一律由 `z-boot-parent:1.2.6` 供给（第三方地板与兄弟仓权威表均已并入 parent 自身），
+模块 POM 不应再出现字面版本钉；若报找不到版本，先确认本地/镜像能解析到 `io.github.yuku123:z-boot-parent:1.2.6`。
 
 ### 起一台服务端（RESP over TCP）
 
@@ -127,8 +127,8 @@ mvn clean install -DskipTests
 java -jar z-cache-server/target/z-cache-server.jar --host 127.0.0.1 --port 6379
 ```
 
-启动参数：`--host` / `--port` / `--data-dir` / `--max-entries` / `--password` / `--password-file` / `--help`。
-同名配置也认系统属性 `-Dzcache.host` / `-Dzcache.data-dir` / `-Dzcache.password`，以及环境变量
+启动参数：`--host` / `--port` / `--data-dir` / `--max-entries` / `--password` / `--password-file` / `--cluster-enabled yes|no` / `--help`。
+同名配置也认系统属性 `-Dzcache.host` / `-Dzcache.data-dir` / `-Dzcache.password` / `-Dzcache.cluster-enabled`，以及环境变量
 `ZCACHE_HOST` / `ZCACHE_PORT` / `ZCACHE_DATA_DIR` / `ZCACHE_MAX_ENTRIES` / `ZCACHE_PASSWORD` / `ZCACHE_PASSWORD_FILE`。
 `--data-dir` 一给即开持久化（AOF/RDB）。**未设口令时启动会 WARN**：`127.0.0.1` 之外的地址裸奔 6379 = 整库可读写。
 
@@ -188,8 +188,8 @@ z:
 | 事务 | `MULTI EXEC DISCARD WATCH UNWATCH` | ✅ WATCH 中止判据已修正 |
 | 持久化 | `SAVE BGSAVE LASTSAVE BGREWRITEAOF` | ✅ 真正落盘 / 启动重放 |
 | 运维 | `INFO MONITOR CLIENT CONFIG SLOWLOG DEBUG TIME ECHO PING` | ✅（`CONFIG` 只认 AOF 两条旋钮名） |
-| Lua | `EVAL EVALSHA SCRIPT` | ❌ 未实现，回 `ERR unknown command` |
-| Cluster | `CLUSTER` | ❌ 无命令，2.0.0 规划 |
+| Lua | `EVAL EVALSHA SCRIPT LOAD/EXISTS/FLUSH/KILL` | ✅ 服务端 LuaJ 沙箱执行，默认 5 秒超时；禁止嵌套/阻塞/管理命令 |
+| Cluster | `CLUSTER KEYSLOT/MYID/INFO/NODES/SLOTS/ADDSLOTS/DELSLOTS/ADDSLOTSRANGE/DELSLOTSRANGE/SETSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/MEET` + `ASKING` | ✅ 槽路由与 MOVED/ASK/CROSSSLOT 重定向；含静态 MEET 拓扑同步 |
 
 ---
 
@@ -244,9 +244,9 @@ MIT License，全文见根 [`LICENSE`](LICENSE)（`Copyright (c) 2026 z-opc-foun
 
 - [`_doc/001_arch/`](_doc/001_arch/) —— 架构与设计：
   - [`00-overview.md`](_doc/001_arch/00-overview.md) —— 项目总览：5 个模块的职责边界、RESP2 命令面做到哪一格、存储引擎与 16 库、
-    RDB/AOF 持久化、分布式锁的非原子解锁、嵌入式缓存、Spring Boot starter 的配置与 Bean、部署形态与源码包树
+    RDB/AOF 持久化、分布式锁的 Lua 原子解锁、Lua 脚本与 Cluster 分片、嵌入式缓存、Spring Boot starter 的配置与 Bean、部署形态与源码包树
   - [`01-module-structure.md`](_doc/001_arch/01-module-structure.md) —— 模块结构与命令清单
-  - [`08-design.md`](_doc/001_arch/08-design.md) —— DistributedLock API / Watchdog 设计稿（文中"Lua 解锁"是设计目标，服务端尚未实现 EVAL，实际走 GET+DEL）
+  - [`08-design.md`](_doc/001_arch/08-design.md) —— DistributedLock API / Watchdog 设计稿（Lua 解锁/续约已由服务端 EVAL 原子实现，无 Lua 服务端才回退 GET+DEL）
   - [`09-selection.md`](_doc/001_arch/09-selection.md) —— Redisson vs 自研选型调研
   - [`10-selection-cluster.md`](_doc/001_arch/10-selection-cluster.md) —— 一致性哈希 vs 16384 槽调研（2.0.0 规划）
   - 测试产物（**非架构文档**，如实标注）：

@@ -14,30 +14,15 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * DistributedLock 的默认实现。
  *
- * <p>基于 {@link ZCacheClient} 的 SET NX PX + GET/DEL 实现分布式锁。
+ * <p>基于 {@link ZCacheClient} 的 SET NX PX 获取锁；unlock / renew 优先通过服务端
+ * {@code EVAL} 执行 {@code resources/scripts/unlock.lua} 与 {@code renew.lua}，
+ * 在一个原子步骤里完成「校验 ownerId/fencingToken → DEL / SET PX」。
  *
- * <p><b>原子性说明（务必读完再用这把锁）</b>：{@code tryLock} 用 SET NX PX 获取，
- * 这一步是原子的。但 {@code unlock} / {@code renew} 走的是 GET + 条件 DEL/SET
- * <b>两次独立往返</b>，而 <b>当前 z-cache-server 没有实现 EVAL/SCRIPT</b>
- * （全仓 grep EVAL 只命中本类与本类的单测；{@code resources/scripts/*.lua} 是客户端
- * 侧的资源，服务端没有解释器），所以类里那两条 {@code tryXxxViaEval} 对着自家
- * 服务端<b>每次都会落回非原子路径</b>——它不是「以防万一」的兜底，而是唯一路径。
- *
- * <p>由此得到的真实性质，请不要误读成「安全」：
- * <ul>
- *   <li>ownerId 校验与 DEL/SET <b>不在同一个原子步骤里</b>。校验通过之后、删除或
- *       改写到达服务端之前，锁可能因 TTL 到期而消失并被另一个客户端拿到；此时本类的
- *       DEL 会<b>删掉别人的锁</b>，{@code renewFallback} 的 SET（连 XX 都没有）会把
- *       <b>别人的锁值覆盖成自己的旧值</b>并顺手重置 TTL。两个客户端于是同时认为自己
- *       持锁，互斥被破坏。</li>
- *   <li>{@link Lock#getFencingToken()} 的 fencing token 正是为这种「拿锁时已经过期」
- *       的情形准备的兜底：业务侧在 DB 写入处用 {@code fencing_token < ?} 拒绝陈旧持有者。
- *       但它<b>不是</b>让 unlock/renew 本身变安全的手段。</li>
- * </ul>
- *
- * <p>要根治需要服务端提供一条原子的「比较 owner 再删除/续期」命令（Redis 的做法是
- * EVAL + Lua）。在服务端补上之前，请把本类视为<b>尽力而为</b>的锁：配合业务侧
- * fencing token 使用，且不要把 unlock 的返回值当成互斥已被严格保证。
+ * <p>当前 z-cache-server 已实现 EVAL/EVALSHA/SCRIPT 与 Lua 沙箱，因此对自家服务端
+ * 会走原子脚本路径：EVAL 异常返回（老版本服务端不支持 EVAL、NOSCRIPT 等网络/协议错误）
+ * 时才退回 GET + 条件 DEL/SET 的两次独立往返兜底。兜底路径仍然不是原子的：校验通过后
+ * 到删除/改写到达服务端之前，锁可能因 TTL 到期并易主，因此仅用于兼容无 Lua 的服务端；
+ * 在兜底路径下仍建议业务侧配合 {@link Lock#getFencingToken()} 做防陈旧持有者校验。
  *
  * @author zifang
  * @since 1.3.0
@@ -47,6 +32,9 @@ import java.util.concurrent.atomic.AtomicLong;
 public class DistributedLockImpl implements DistributedLock {
 
     private static final Logger logger = LogManager.getLogger(DistributedLockImpl.class);
+
+    /** EVAL 不可用（网络异常/老服务端不支持）的哨兵值，区别于脚本返回的 -1..-4。 */
+    private static final long EVAL_UNAVAILABLE = Long.MIN_VALUE;
 
     /** value 分隔符：ownerId|fencingToken */
     private static final String SEPARATOR = "|";
@@ -137,12 +125,12 @@ public class DistributedLockImpl implements DistributedLock {
 
         // 尝试 EVAL（服务端支持时使用原子 Lua 脚本）
         long result = tryUnlockViaEval(lock);
-        if (result >= 0) {
+        if (result != EVAL_UNAVAILABLE) {
             handleUnlockResult(key, ownerId, result);
             return;
         }
 
-        // Fallback：GET + 条件 DEL（非原子，但 ownerId 校验保证安全性）
+        // Fallback：不支持 EVAL 的服务端才走 GET + 条件 DEL（非原子）
         unlockFallback(key, ownerId);
     }
 
@@ -156,11 +144,11 @@ public class DistributedLockImpl implements DistributedLock {
 
         // 尝试 EVAL（服务端支持时使用原子 Lua 脚本）
         long evalResult = tryRenewViaEval(lock, ttlMs);
-        if (evalResult >= 0) {
+        if (evalResult != EVAL_UNAVAILABLE) {
             return evalResult == 1;
         }
 
-        // Fallback：GET + 条件 SET PX
+        // Fallback：不支持 EVAL 的服务端才走 GET + 条件 SET PX
         return renewFallback(key, ownerId, lock, ttlMs);
     }
 
@@ -251,9 +239,9 @@ public class DistributedLockImpl implements DistributedLock {
     }
 
     /**
-     * 尝试通过 EVALSHA/EVAL 原子解锁（服务端支持时）。
+     * 尝试通过 EVAL 原子解锁（服务端支持时）。
      *
-     * @return >= 0 表示 EVAL 成功执行，< 0 表示服务端不支持 EVAL
+     * @return 脚本结果（1 / -1..-4）或 {@link #EVAL_UNAVAILABLE}
      */
     private long tryUnlockViaEval(Lock lock) {
         try {
@@ -263,16 +251,16 @@ public class DistributedLockImpl implements DistributedLock {
             );
             return toLongValue(resp);
         } catch (Exception e) {
-            // EVAL 命令不支持，fallback
+            // EVAL 命令不支持或协议异常，走 fallback
             logger.debug("EVAL unlock not available, using fallback: {}", e.getMessage());
-            return -1;
+            return EVAL_UNAVAILABLE;
         }
     }
 
     /**
      * 尝试通过 EVAL 原子续约（服务端支持时）。
      *
-     * @return >= 0 表示 EVAL 成功执行，< 0 表示服务端不支持 EVAL
+     * @return 脚本结果（1 成功 / 0 锁不存在或非本人）或 {@link #EVAL_UNAVAILABLE}
      */
     private long tryRenewViaEval(Lock lock, long ttlMs) {
         try {
@@ -283,7 +271,7 @@ public class DistributedLockImpl implements DistributedLock {
             return toLongValue(resp);
         } catch (Exception e) {
             logger.debug("EVAL renew not available, using fallback: {}", e.getMessage());
-            return -1;
+            return EVAL_UNAVAILABLE;
         }
     }
 

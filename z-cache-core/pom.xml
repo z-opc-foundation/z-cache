@@ -50,6 +50,12 @@
             <artifactId>z-ext-core</artifactId>
             <version>1.2.6</version>
         </dependency>
+        <!-- Redis 风格 Lua 脚本执行器：纯 Java 5.1 兼容解释器 -->
+        <dependency>
+            <groupId>org.luaj</groupId>
+            <artifactId>luaj-jse</artifactId>
+            <version>3.0.1</version>
+        </dependency>
         <!-- Common module -->
         <dependency>
             <groupId>io.github.yuku123</groupId>

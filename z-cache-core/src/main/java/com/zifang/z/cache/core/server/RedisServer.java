@@ -1,5 +1,6 @@
 package com.zifang.z.cache.core.server;
 
+import com.zifang.z.cache.core.cluster.ClusterState;
 import com.zifang.z.cache.core.command.CommandHandler;
 import com.zifang.z.cache.core.logging.SlowLog;
 import com.zifang.z.cache.core.persistence.AofPersistence;
@@ -107,8 +108,9 @@ public class RedisServer {
         SlowLog scopeSlowLog = new SlowLog();
         int scopeSlowlogMs = intProperty("zcache.slowlog-log-slower-than", 10, 0);
         scopeSlowLog.setSlowLogThresholdNanos(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(scopeSlowlogMs));
+        ClusterState clusterState = new ClusterState(host, port);
         this.scope = new com.zifang.z.cache.core.command.ServerScope(
-                new StreamStore(16), scopeSlowLog);
+                new StreamStore(16), scopeSlowLog, clusterState);
         // stream 表注入给 store，而不是让 store 自己 new 一份：这台服务器的流只有一个主人
         // （ServerScope），TYPE / EXISTS / DBSIZE 只是替它回答"这一台有没有这个键"。
         // 不注入的那些用法（单测直接 new MemoryStore、嵌入式）就维持注入前的形状 ——
@@ -120,6 +122,19 @@ public class RedisServer {
     /** 这台服务器的共享状态；连接、Stream、慢查询账都到这一台为止。 */
     public com.zifang.z.cache.core.command.ServerScope serverScope() {
         return scope;
+    }
+
+    /** 本台服务器的集群拓扑状态（默认 disabled，需 setClusterEnabled(true) 启用路由）。 */
+    public ClusterState cluster() {
+        return scope.clusterState();
+    }
+
+    public void setClusterEnabled(boolean enabled) {
+        scope.clusterState().setEnabled(enabled);
+    }
+
+    public boolean isClusterEnabled() {
+        return scope.clusterState().isEnabled();
     }
 
     /**

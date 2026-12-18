@@ -1,11 +1,15 @@
 package com.zifang.z.cache.core.command;
 
+import com.zifang.z.cache.common.cluster.ClusterHash;
+import com.zifang.z.cache.common.cluster.ClusterKeys;
 import com.zifang.z.cache.common.protocol.*;
+import com.zifang.z.cache.core.cluster.ClusterState;
 import com.zifang.z.cache.core.logging.SlowLog;
 import com.zifang.z.cache.core.persistence.AofPersistence;
 import com.zifang.z.cache.core.persistence.AofTuning;
 import com.zifang.z.cache.core.persistence.RdbPersistence;
 import com.zifang.z.cache.core.pubsub.PubSubManager;
+import com.zifang.z.cache.core.script.LuaScriptEngine;
 import com.zifang.z.cache.core.storage.*;
 import com.zifang.z.cache.core.stream.StreamStore;
 import com.zifang.z.cache.core.stream.StreamEntry;
@@ -18,6 +22,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Redis 命令处理器 — 支持完整 Redis 命令集的内存缓存服务器。
@@ -82,6 +87,13 @@ public class CommandHandler {
 
     /** 这条连接所属服务器的那一份共享状态；未绑定时为 null，读侧退回进程级默认值。 */
     private volatile ServerScope scope;
+
+    /** 没有 scope 的连接共用的进程级命令锁与集群状态（单测直接 new 的场景）。 */
+    private static final ReentrantLock DEFAULT_COMMAND_LOCK = new ReentrantLock();
+    private static final ClusterState DEFAULT_CLUSTER_STATE = new ClusterState("127.0.0.1", 6379);
+
+    /** ASKING 只能生效于紧随其后的那一条命令。 */
+    private volatile boolean asking;
 
     /** 进程级默认连接登记表：没有服务器注入时（单测直接 new）用这一份。 */
     private static final ConcurrentMap<ChannelHandlerContext, CommandHandler> DEFAULT_CONNECTIONS
@@ -187,6 +199,26 @@ public class CommandHandler {
         return s != null ? s.loading() : defaultLoading;
     }
 
+    private ClusterState clusterState() {
+        ServerScope s = this.scope;
+        return s != null ? s.clusterState() : DEFAULT_CLUSTER_STATE;
+    }
+
+    private ReentrantLock commandLock() {
+        ServerScope s = this.scope;
+        return s != null ? s.commandLock() : DEFAULT_COMMAND_LOCK;
+    }
+
+    private ConcurrentMap<String, String> scripts() {
+        ServerScope s = this.scope;
+        if (s != null) {
+            return s.scripts();
+        }
+        return DEFAULT_SCRIPTS;
+    }
+
+    private static final ConcurrentMap<String, String> DEFAULT_SCRIPTS = new ConcurrentHashMap<>();
+
     public static StreamStore getStreamStore() { return defaultStreamStore; }
     public static SlowLog getSlowLog() { return defaultSlowLog; }
 
@@ -275,7 +307,27 @@ public class CommandHandler {
         handle(RespArray.of(parts));
     }
 
+    private static boolean isBlockingRequest(Object request) {
+        if (!(request instanceof RespArray)) {
+            return false;
+        }
+        String[] args = ((RespArray) request).toStringArray();
+        return args.length > 0 && args[0] != null
+                && BLOCKING_POP_COMMANDS.contains(args[0].toUpperCase(Locale.ROOT));
+    }
+
+    /**
+     * 所有命令的入口。非阻塞命令在一把可重入锁内串行执行：Lua 脚本（EVAL/EVALSHA）内部的
+     * redis.call 会递归回到这里，同线程重入不会自锁，而其它客户端连接在这段时间里排队等待，
+     * 于是"GET 后 DEL / SET"这类脚本相对外部命令是原子的。阻塞命令不加锁，避免挂起的
+     * BLPOP 占住整台服务器。
+     */
     public Object handle(Object request) {
+        ReentrantLock lock = isBlockingRequest(request) ? null : commandLock();
+        if (lock != null) {
+            lock.lock();
+        }
+        try {
         if (request == null) return RespError.of("ERR", "empty request");
         if (!(request instanceof RespArray)) {
             logger.warn("Request is not an array: {}", request.getClass().getName());
@@ -325,6 +377,13 @@ public class CommandHandler {
 
         if ("AUTH".equals(cmd)) return handleAuth(args);
         if (!authenticated) return RespError.of("NOAUTH", "Authentication required.");
+
+        boolean askingThisCommand = this.asking;
+        this.asking = false;
+        if (!isLoading()) {
+            RespError clusterError = clusterRouteError(args, cmd, askingThisCommand);
+            if (clusterError != null) return clusterError;
+        }
 
         // WATCH 不入队：Redis 把它标成 no-multi，在事务里出现是当场报错而不是排队。
         // 以前它和 SET 一样吃 +QUEUED，于是"事务里 WATCH"要到 EXEC 之后才发现根本没生效。
@@ -470,6 +529,14 @@ public class CommandHandler {
                 case "PUNSUBSCRIBE": result = handlePunsubscribe(args); break;
                 case "PUBLISH":      result = handlePublish(args);      break;
                 case "PUBSUB":       result = handlePubsub(args);       break;
+                case "EVAL":         result = handleEval(args, false);   break;
+                case "EVALSHA":      result = handleEval(args, true);    break;
+                case "SCRIPT":       result = handleScript(args);        break;
+                case "CLUSTER":      result = handleCluster(args);       break;
+                case "ASKING":
+                    this.asking = true;
+                    result = RespSimpleString.of("OK");
+                    break;
                 case "BGSAVE":  result = handleBgsave(); break;
                 case "BGREWRITEAOF": result = handleBgrewriteaof(); break;
                 case "SAVE":    result = handleSave(); break;
@@ -526,6 +593,11 @@ public class CommandHandler {
         } catch (Exception e) {
             logger.error("Error executing command: {} - {}", cmd, e.getMessage(), e);
             return RespError.of("ERR", "internal error: " + e.getMessage());
+        }
+        } finally {
+            if (lock != null) {
+                lock.unlock();
+            }
         }
     }
 
@@ -3974,6 +4046,407 @@ public class CommandHandler {
             return null;
         }
         return new String[]{"BLPOP".equals(cmd) ? "LPOP" : "RPOP", poppedKey};
+    }
+
+    // ==================== Lua 脚本 ====================
+
+    private RespError clusterRouteError(String[] args, String cmd, boolean askingFlag) {
+        ClusterState cluster = clusterState();
+        if (!cluster.isEnabled() || "CLUSTER".equals(cmd) || "ASKING".equals(cmd)
+                || "SCRIPT".equals(cmd)) {
+            return null;
+        }
+        List<String> keys = ClusterKeys.keys(args);
+        if (keys.isEmpty()) {
+            return null;
+        }
+        int slot = ClusterHash.slot(keys.get(0));
+        for (int i = 1; i < keys.size(); i++) {
+            if (ClusterHash.slot(keys.get(i)) != slot) {
+                return RespError.of("CROSSSLOT", "Keys in request don't hash to the same slot");
+            }
+        }
+        if (cluster.ownsSlot(slot)) {
+            String migratingTo = cluster.migratingTarget(slot);
+            if (migratingTo != null) {
+                boolean allPresent = true;
+                for (String key : keys) {
+                    if (!keyExists(key)) {
+                        allPresent = false;
+                        break;
+                    }
+                }
+                if (!allPresent) {
+                    ClusterState.Owner target = cluster.ownerByNodeId(migratingTo);
+                    if (target != null) {
+                        return RespError.of("ASK", slot + " " + target.host() + ":" + target.port());
+                    }
+                    return RespError.of("CLUSTERDOWN", "Hash slot not served");
+                }
+            }
+            return null;
+        }
+        if (cluster.importingSource(slot) != null && askingFlag) {
+            return null;
+        }
+        ClusterState.Owner owner = cluster.ownerOf(slot);
+        if (owner == null) {
+            return RespError.of("CLUSTERDOWN", "Hash slot not served");
+        }
+        return RespError.of("MOVED", slot + " " + owner.host() + ":" + owner.port());
+    }
+
+    private Object handleEval(String[] args, boolean bySha) {
+        String command = bySha ? "EVALSHA" : "EVAL";
+        if (args.length < 3) {
+            return RespError.wrongNumberOfArguments(command);
+        }
+        int numKeys;
+        try {
+            numKeys = intArg(args[2]);
+        } catch (NumberFormatException e) {
+            return RespError.notAnInteger();
+        }
+        if (numKeys < 0 || numKeys > args.length - 3) {
+            return RespError.of("ERR", "Number of keys can't be greater than number of args");
+        }
+        String script;
+        if (bySha) {
+            script = scripts().get(args[1] == null ? "" : args[1].toLowerCase(Locale.ROOT));
+            if (script == null) {
+                return RespError.of("NOSCRIPT", "No matching script. Please use EVAL.");
+            }
+        } else {
+            script = args[1];
+            String sha = LuaScriptEngine.sha1Hex(script);
+            scripts().putIfAbsent(sha, script);
+        }
+        List<String> keys = new ArrayList<>(numKeys);
+        for (int i = 0; i < numKeys; i++) {
+            keys.add(args[3 + i]);
+        }
+        List<String> argv = new ArrayList<>(args.length - 3 - numKeys);
+        for (int i = 3 + numKeys; i < args.length; i++) {
+            argv.add(args[i]);
+        }
+        return LuaScriptEngine.eval(script, keys, argv, scriptCmd -> {
+            Object[] parts = new Object[scriptCmd.length];
+            for (int i = 0; i < scriptCmd.length; i++) {
+                parts[i] = RespBulkString.of(scriptCmd[i] == null ? "" : scriptCmd[i]);
+            }
+            return this.handle(RespArray.of(parts));
+        });
+    }
+
+    private Object handleScript(String[] args) {
+        if (args.length < 2) {
+            return RespError.wrongNumberOfArguments("SCRIPT");
+        }
+        String sub = args[1].toUpperCase(Locale.ROOT);
+        switch (sub) {
+            case "LOAD": {
+                if (args.length != 3) {
+                    return RespError.wrongNumberOfArguments("SCRIPT LOAD");
+                }
+                String error = LuaScriptEngine.validateSyntax(args[2]);
+                if (error != null) {
+                    return RespError.of("ERR", "Error compiling script: " + error);
+                }
+                String sha = LuaScriptEngine.sha1Hex(args[2]);
+                scripts().put(sha, args[2]);
+                return RespBulkString.of(sha);
+            }
+            case "EXISTS": {
+                if (args.length < 3) {
+                    return RespError.wrongNumberOfArguments("SCRIPT EXISTS");
+                }
+                Object[] existed = new Object[args.length - 2];
+                for (int i = 2; i < args.length; i++) {
+                    String sha = args[i] == null ? "" : args[i].toLowerCase(Locale.ROOT);
+                    existed[i - 2] = RespInteger.of(scripts().containsKey(sha) ? 1 : 0);
+                }
+                return RespArray.of(existed);
+            }
+            case "FLUSH": {
+                if (args.length > 3) {
+                    return RespError.wrongNumberOfArguments("SCRIPT FLUSH");
+                }
+                if (args.length == 3 && !"ASYNC".equalsIgnoreCase(args[2])
+                        && !"SYNC".equalsIgnoreCase(args[2])) {
+                    return RespError.syntaxError();
+                }
+                scripts().clear();
+                return RespSimpleString.of("OK");
+            }
+            case "KILL": {
+                if (args.length > 2) {
+                    return RespError.wrongNumberOfArguments("SCRIPT KILL");
+                }
+                return RespError.of("NOTBUSY", "No scripts in execution right now.");
+            }
+            default:
+                return RespError.of("ERR", "Unknown SCRIPT subcommand or wrong number of arguments for '" + args[1] + "'");
+        }
+    }
+
+    // ==================== Cluster ====================
+
+    private Object handleCluster(String[] args) {
+        ClusterState cluster = clusterState();
+        if (args.length < 2) {
+            return RespError.wrongNumberOfArguments("CLUSTER");
+        }
+        String sub = args[1].toUpperCase(Locale.ROOT);
+        switch (sub) {
+            case "KEYSLOT": {
+                if (args.length != 3) {
+                    return RespError.wrongNumberOfArguments("CLUSTER KEYSLOT");
+                }
+                return RespInteger.of(ClusterHash.slot(args[2]));
+            }
+            case "MYID": {
+                return RespBulkString.of(cluster.nodeId());
+            }
+            case "INFO": {
+                return RespBulkString.of(cluster.infoText());
+            }
+            case "NODES": {
+                List<String> lines = cluster.nodesLines();
+                StringBuilder sb = new StringBuilder();
+                for (String line : lines) {
+                    sb.append(line).append('\n');
+                }
+                return RespBulkString.of(sb.toString());
+            }
+            case "SLOTS": {
+                List<Object> out = new ArrayList<>();
+                for (ClusterState.SlotRange range : cluster.slotRanges()) {
+                    out.add(RespArray.of(
+                            RespInteger.of(range.start()),
+                            RespInteger.of(range.end()),
+                            RespArray.of(
+                                    RespBulkString.of(range.host()),
+                                    RespInteger.of(range.port()),
+                                    RespBulkString.of(range.nodeId()))));
+                }
+                return RespArray.of(out.toArray());
+            }
+            case "ADDSLOTS": {
+                if (args.length < 3) {
+                    return RespError.wrongNumberOfArguments("CLUSTER ADDSLOTS");
+                }
+                int[] slots = new int[args.length - 2];
+                for (int i = 2; i < args.length; i++) {
+                    Integer slot = parseSlot(args[i]);
+                    if (slot == null) {
+                        return RespError.of("ERR", "Invalid or out of range slot");
+                    }
+                    slots[i - 2] = slot;
+                }
+                for (int slot : slots) {
+                    if (cluster.ownerOf(slot) != null) {
+                        return RespError.of("ERR", "Slot " + slot + " is already busy");
+                    }
+                }
+                for (int slot : slots) {
+                    cluster.addMySlot(slot);
+                }
+                return RespSimpleString.of("OK");
+            }
+            case "DELSLOTS": {
+                if (args.length < 3) {
+                    return RespError.wrongNumberOfArguments("CLUSTER DELSLOTS");
+                }
+                int[] slots = new int[args.length - 2];
+                for (int i = 2; i < args.length; i++) {
+                    Integer slot = parseSlot(args[i]);
+                    if (slot == null) {
+                        return RespError.of("ERR", "Invalid or out of range slot");
+                    }
+                    if (!cluster.ownsSlot(slot)) {
+                        return RespError.of("ERR", "Slot " + slot + " is not assigned to this node");
+                    }
+                    slots[i - 2] = slot;
+                }
+                for (int slot : slots) {
+                    cluster.delMySlot(slot);
+                }
+                return RespSimpleString.of("OK");
+            }
+            case "ADDSLOTSRANGE":
+            case "DELSLOTSRANGE": {
+                if (args.length != 4) {
+                    return RespError.wrongNumberOfArguments("CLUSTER " + sub);
+                }
+                Integer start = parseSlot(args[2]);
+                Integer end = parseSlot(args[3]);
+                if (start == null || end == null || start > end) {
+                    return RespError.of("ERR", "Invalid or out of range slot");
+                }
+                if ("ADDSLOTSRANGE".equals(sub)) {
+                    for (int slot = start; slot <= end; slot++) {
+                        if (cluster.ownerOf(slot) != null) {
+                            return RespError.of("ERR", "Slot " + slot + " is already busy");
+                        }
+                    }
+                    cluster.addSlotRange(start, end);
+                } else {
+                    for (int slot = start; slot <= end; slot++) {
+                        if (!cluster.ownsSlot(slot)) {
+                            return RespError.of("ERR", "Slot " + slot + " is not assigned to this node");
+                        }
+                    }
+                    cluster.delSlotRange(start, end);
+                }
+                return RespSimpleString.of("OK");
+            }
+            case "SETSLOT": {
+                if (args.length < 4 || args.length > 5) {
+                    return RespError.wrongNumberOfArguments("CLUSTER SETSLOT");
+                }
+                Integer slot = parseSlot(args[2]);
+                if (slot == null) {
+                    return RespError.of("ERR", "Invalid or out of range slot");
+                }
+                String state = args[3].toUpperCase(Locale.ROOT);
+                switch (state) {
+                    case "STABLE":
+                        cluster.clearMigration(slot);
+                        return RespSimpleString.of("OK");
+                    case "NODE": {
+                        if (args.length != 5) {
+                            return RespError.wrongNumberOfArguments("CLUSTER SETSLOT");
+                        }
+                        if (cluster.ownerByNodeId(args[4]) == null) {
+                            return RespError.of("ERR", "Unknown node " + args[4]);
+                        }
+                        if (!cluster.setSlotOwner(slot, args[4])) {
+                            return RespError.of("ERR", "Unable to set slot owner");
+                        }
+                        return RespSimpleString.of("OK");
+                    }
+                    case "MIGRATING": {
+                        if (args.length != 5) {
+                            return RespError.wrongNumberOfArguments("CLUSTER SETSLOT");
+                        }
+                        if (!cluster.ownsSlot(slot)) {
+                            return RespError.of("ERR", "I'm not the owner of hash slot " + slot);
+                        }
+                        if (cluster.ownerByNodeId(args[4]) == null) {
+                            return RespError.of("ERR", "Unknown node " + args[4]);
+                        }
+                        cluster.setMigrating(slot, args[4]);
+                        return RespSimpleString.of("OK");
+                    }
+                    case "IMPORTING": {
+                        if (args.length != 5) {
+                            return RespError.wrongNumberOfArguments("CLUSTER SETSLOT");
+                        }
+                        if (cluster.ownerByNodeId(args[4]) == null) {
+                            return RespError.of("ERR", "Unknown node " + args[4]);
+                        }
+                        cluster.setImporting(slot, args[4]);
+                        return RespSimpleString.of("OK");
+                    }
+                    default:
+                        return RespError.syntaxError();
+                }
+            }
+            case "COUNTKEYSINSLOT": {
+                if (args.length != 3) {
+                    return RespError.wrongNumberOfArguments("CLUSTER COUNTKEYSINSLOT");
+                }
+                Integer slot = parseSlot(args[2]);
+                if (slot == null) {
+                    return RespError.of("ERR", "Invalid or out of range slot");
+                }
+                int count = 0;
+                for (int db = 0; db < store.getDbCount(); db++) {
+                    for (String key : store.liveKeys(db)) {
+                        if (ClusterHash.slot(key) == slot) {
+                            count++;
+                        }
+                    }
+                }
+                return RespInteger.of(count);
+            }
+            case "GETKEYSINSLOT": {
+                if (args.length != 4) {
+                    return RespError.wrongNumberOfArguments("CLUSTER GETKEYSINSLOT");
+                }
+                Integer slot = parseSlot(args[2]);
+                int limit;
+                try {
+                    limit = intArg(args[3]);
+                } catch (NumberFormatException e) {
+                    return RespError.notAnInteger();
+                }
+                if (slot == null) {
+                    return RespError.of("ERR", "Invalid or out of range slot");
+                }
+                if (limit < 0) {
+                    return RespError.of("ERR", "count should be greater than or equal to 0");
+                }
+                List<Object> keys = new ArrayList<>();
+                outer:
+                for (int db = 0; db < store.getDbCount(); db++) {
+                    for (String key : store.liveKeys(db)) {
+                        if (ClusterHash.slot(key) == slot) {
+                            keys.add(RespBulkString.of(key));
+                            if (keys.size() >= limit) {
+                                break outer;
+                            }
+                        }
+                    }
+                }
+                return RespArray.of(keys.toArray());
+            }
+            case "MEET": {
+                if (args.length == 4) {
+                    int peerPort;
+                    try {
+                        peerPort = intArg(args[3]);
+                    } catch (NumberFormatException e) {
+                        return RespError.notAnInteger();
+                    }
+                    if (peerPort < 1 || peerPort > 65535) {
+                        return RespError.of("ERR", "Invalid port");
+                    }
+                    try {
+                        cluster.meet(args[2], peerPort);
+                        return RespSimpleString.of("OK");
+                    } catch (Exception e) {
+                        return RespError.of("ERR", "Failed to meet " + args[2] + ":" + peerPort
+                                + ": " + e.getMessage());
+                    }
+                }
+                if (args.length == 6) {
+                    int peerPort;
+                    try {
+                        peerPort = intArg(args[3]);
+                    } catch (NumberFormatException e) {
+                        return RespError.notAnInteger();
+                    }
+                    cluster.addPeer(args[4], args[2], peerPort, ClusterState.decodeRanges(args[5]));
+                    return RespSimpleString.of("OK");
+                }
+                return RespError.wrongNumberOfArguments("CLUSTER MEET");
+            }
+            default:
+                return RespError.of("ERR", "Unknown subcommand or wrong number of arguments for '" + args[1] + "'. Try CLUSTER HELP.");
+        }
+    }
+
+    private static Integer parseSlot(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        try {
+            int slot = intArg(raw);
+            return slot >= 0 && slot < ClusterState.SLOT_COUNT ? slot : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private boolean keyExists(String k) { return store.typeOfDb(currentDb, k) != MemoryStore.DataType.NONE; }

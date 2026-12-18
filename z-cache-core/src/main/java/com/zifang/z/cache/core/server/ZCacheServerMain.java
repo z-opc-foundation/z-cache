@@ -21,6 +21,7 @@ public class ZCacheServerMain {
         }
         int port = RedisServer.DEFAULT_PORT;
         int maxEntries = Integer.getInteger("zcache.max-entries", 0);
+        boolean clusterEnabled = "yes".equalsIgnoreCase(System.getProperty("zcache.cluster-enabled", "no"));
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -44,6 +45,19 @@ public class ZCacheServerMain {
                         password = reader.readLine();
                     } catch (java.io.IOException e) {
                         fail("Cannot read password file: " + e.getMessage());
+                    }
+                    break;
+                case "--cluster-enabled":
+                    if (i + 1 >= args.length) {
+                        fail("--cluster-enabled requires an argument (yes|no)");
+                    }
+                    String clusterValue = args[++i];
+                    if ("yes".equalsIgnoreCase(clusterValue)) {
+                        clusterEnabled = true;
+                    } else if ("no".equalsIgnoreCase(clusterValue)) {
+                        clusterEnabled = false;
+                    } else {
+                        fail("Invalid --cluster-enabled value: " + clusterValue + " (expected yes|no)");
                     }
                     break;
                 case "--data-dir":
@@ -105,6 +119,7 @@ public class ZCacheServerMain {
         }
 
         RedisServer server = new RedisServer(host, port, maxEntries, password);
+        server.setClusterEnabled(clusterEnabled);
         if (dataDir != null && !dataDir.isEmpty()) {
             // 不调用 setDataDir，RDB/AOF 与 BGSAVE 路径全部不生效（1.3.x 之前一直漏在这里）
             server.setDataDir(dataDir);
@@ -155,6 +170,7 @@ public class ZCacheServerMain {
         System.out.println("  -p, --port <port>    Listen port (default: 6379)");
         System.out.println("  --max-entries <n>    Maximum keys, 0 means unlimited");
         System.out.println("  --data-dir <dir>     Enable RDB/AOF persistence and snapshots in <dir>");
+        System.out.println("  --cluster-enabled <yes|no>  Enable hash-slot routing (CLUSTER commands, default: no)");
         System.out.println("  -h, --help           Show this help message");
         System.out.println();
         System.out.println("Persistence tuning (system properties, only with --data-dir):");
