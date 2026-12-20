@@ -1,5 +1,6 @@
 package com.zifang.z.cache.spring.host;
 
+import com.zifang.util.core.lang.StringUtil;
 import com.zifang.util.json.JsonUtil;
 import com.zifang.z.cache.client.ZCacheClient;
 import com.zifang.z.cache.common.protocol.RespArray;
@@ -971,7 +972,7 @@ public class CacheProxyController {
             return null;
         }
         Object v = ((Map<String, Object>) sec).get(key);
-        return v == null ? null : String.valueOf(v);
+        return StringUtil.parseString(v);
     }
 
     /** 路 B 的应答者是谁 —— 三态，绝不含糊。 */
